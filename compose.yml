@@ -8,6 +8,9 @@ services:
       - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - ./caddy/index.html:/usr/share/caddy/index.html:ro
       - caddy_data:/data
+  
+  backend:
+    build: ./backend
 
 volumes:
   caddy_data:

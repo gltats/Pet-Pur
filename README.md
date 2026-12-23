@@ -15,12 +15,28 @@ We're planning to build Pet&Pur using the following technologies:
 | Component | Technology |
 |---|---|
 | Frontend | React (planned) |
-| Backend | Rust |
-| Database | PostgreSQL |
+| Backend | Rust, Axum & Tokio |
+| Database | PostgreSQL (planned) |
 | Web Server | Caddy |
 | Containerisation | Docker & Docker Compose |
 | Version Control | Git & GitHub |
 | CI/CD | GitHub Actions |
+
+## 🏗️ Current Architecture
+
+```mermaid
+flowchart TD
+    A[Browser / Client] -->|HTTPS :8443| B
+    subgraph Docker Network
+        B[Caddy Reverse Proxy]
+        B -->|/| C[Static HTML]
+        B -->|/api/*| D[Rust Backend]
+    end
+```
+
+Caddy is the application's public entry point.
+The Rust backend listens internally on port 3000
+and is not directly exposed to the host machine.
 
 ## 📋 Prerequisites
 
@@ -48,9 +64,21 @@ We'll keep sensitive information, such as passwords, API keys, and database cred
 
 ### 3. Start Pet&Pur with Docker Compose
 
-We use **Caddy** as our web server and reverse proxy. Currently, Caddy serves our static `index.html` over HTTPS, using a locally generated TLS certificate.
+We use **Caddy** as our web server and reverse proxy.
+Currently, Caddy serves our static `index.html` over
+HTTPS and forwards requests under `/api/*` to our
+Rust backend.
 
-Our Docker Compose setup handles the container configuration, while Caddy manages HTTPS and certificate generation.
+Our backend uses Axum as its web framework and Tokio
+as its asynchronous runtime.
+
+Both services run in separate Docker containers and
+communicate through Docker's internal network. Only
+Caddy exposes ports to the host machine.
+
+Our Docker Compose setup handles container
+configuration, while Caddy manages HTTPS, certificate
+generation, and request routing.
 
 #### Start the application
 
@@ -58,7 +86,7 @@ From the project root, validate our Docker Compose configuration and start the s
 
 ```bash
 docker compose config -q
-docker compose up -d
+docker compose up -d --build
 ```
 
 Once running, our test page is available at:
@@ -110,6 +138,24 @@ If everything is configured correctly, we'll receive the HTML content of our tes
 We should also be able to open **https://localhost:8443** in our browser without a certificate warning.
 
 **Linux (Ubuntu):** We'll document the certificate trust procedure once we've tested our setup on Ubuntu.
+
+#### Verify the backend connection
+
+To verify that Caddy correctly forwards API requests
+to our Rust backend, run:
+
+```bash
+curl https://localhost:8443/api/health
+```
+
+Expected response:
+
+```text
+Pet&Pur backend is running!
+```
+
+This endpoint verifies that our backend is running
+and accessible through Caddy.
 
 #### Troubleshooting
 
@@ -234,13 +280,13 @@ We want to maintain consistent coding standards throughout Pet&Pur. We'll use au
 
 ### Local Checks
 
-**Rust** (once the backend is initialised):
+**Rust**:
 
 ```bash "
 cd backend
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --workspace
 ```
 
 **React** (once the frontend is initialised):
@@ -297,20 +343,30 @@ We'll aim to:
 
 **Current phase:** Infrastructure setup and initial development.
 
-We're building the foundations of Pet&Pur before implementing its core dating features.
+We're building the foundations of Pet&Pur before
+implementing its core dating features.
 
 **Completed:**
+
 - Repository structure and GitHub development workflow.
 - Initial GitHub Actions configuration.
 - Docker Compose setup.
 - Caddy web server serving a static HTML page.
 - Local HTTPS with TLS certificate management.
+- Rust backend initialised with Axum and Tokio.
+- Backend containerisation.
+- Internal Docker networking.
+- Reverse proxy routing for API requests.
+- Initial backend health-check endpoint.
 
 **Next steps:**
-- Initialise the Rust backend.
-- Set up the React frontend.
+
 - Integrate PostgreSQL.
-- Configure Caddy to route requests between the frontend and backend.
+- Establish backend-to-database communication.
+- Set up the React frontend.
+- Configure frontend routing through Caddy.
+- Implement database migrations.
 - Expand our automated tests and CI checks.
 
-We'll continue updating our documentation as Pet&Pur takes shape.
+We'll continue updating our documentation as
+Pet&Pur takes shape.
