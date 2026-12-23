@@ -1,2 +1,9 @@
 # Environment variables and secrets
 .env
+.DS_Store
+
+# Rust build artifacts
+target/
+
+# Caddy local certificates
+caddy/root.crt
