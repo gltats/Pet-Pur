@@ -27,16 +27,23 @@ We're planning to build Pet&Pur using the following technologies:
 ```mermaid
 flowchart TD
     A[Browser / Client] -->|HTTPS :8443| B
+
     subgraph Docker Network
         B[Caddy Reverse Proxy]
         B -->|/| C[Static HTML]
         B -->|/api/*| D[Rust Backend]
+        D -->|SQLx :5432| E[(PostgreSQL 17)]
+        E --- F[(postgres_data)]
     end
 ```
 
 Caddy is the application's public entry point.
-The Rust backend listens internally on port 3000
-and is not directly exposed to the host machine.
+
+The Rust backend listens internally on port 3000 and communicates with PostgreSQL through Docker's internal network using SQLx and an asynchronous connection pool.
+
+PostgreSQL listens internally on port 5432, with database data persisted through the `postgres_data` named volume.
+
+Neither the Rust backend nor PostgreSQL exposes its ports directly to the host machine. All public application requests are handled through Caddy.
 
 ## 📋 Prerequisites
 
@@ -58,27 +65,54 @@ cd Pet-Pur
 
 ### 2. Environment configuration
 
-We'll document the required environment variables as we develop the application.
+Before starting Pet&Pur, create a local environment configuration file from the provided template:
 
-We'll keep sensitive information, such as passwords, API keys, and database credentials, out of version control by using local `.env` files. Please refer to .env.example.
+```bash
+cp .env.example .env
+```
+
+#### Environment variables
+
+| Variable | Description |
+|---|---|
+| `POSTGRES_USER` | PostgreSQL username |
+| `POSTGRES_DB` | PostgreSQL database name |
+| `DATABASE_MAX_CONNECTIONS` | Maximum number of database connections in the backend connection pool (1–100) |
+
+The backend validates its database configuration during startup and exits if any required configuration is missing or invalid.
+
+#### Database secrets
+
+We use Docker secrets to manage database credentials instead of storing passwords directly in environment variables.
+
+Before starting the application for the first time, generate a local database password:
+
+```bash
+mkdir -p secrets
+chmod 700 secrets
+openssl rand -hex 32 > secrets/postgres_password.txt
+chmod 600 secrets/postgres_password.txt
+```
+
+Docker Compose makes the password available to both PostgreSQL and the Rust backend through `/run/secrets/postgres_password`.
+
+Both `.env` and the `secrets/` directory are excluded from version control. Each developer should generate and maintain their own local credentials.
+
+Do not regenerate the password for an existing PostgreSQL database without updating its credentials accordingly.
 
 ### 3. Start Pet&Pur with Docker Compose
 
-We use **Caddy** as our web server and reverse proxy.
-Currently, Caddy serves our static `index.html` over
-HTTPS and forwards requests under `/api/*` to our
-Rust backend.
+Our application currently consists of three services:
 
-Our backend uses Axum as its web framework and Tokio
-as its asynchronous runtime.
+- **Caddy:** Web server and reverse proxy responsible for HTTPS, certificate management and request routing.
+- **Backend:** Rust application using Axum as its web framework, Tokio as its asynchronous runtime and SQLx for database connectivity.
+- **PostgreSQL:** Relational database responsible for persistent application data.
 
-Both services run in separate Docker containers and
-communicate through Docker's internal network. Only
-Caddy exposes ports to the host machine.
+All three services run in separate Docker containers and communicate through Docker's internal network. Only Caddy exposes ports to the host machine.
 
-Our Docker Compose setup handles container
-configuration, while Caddy manages HTTPS, certificate
-generation, and request routing.
+Docker Compose manages service configuration, networking, persistent volumes, secrets and startup dependencies.
+
+PostgreSQL includes a health check, and the backend waits for PostgreSQL to become healthy before starting. The backend then establishes its database connection pool before accepting HTTP requests.
 
 #### Start the application
 
@@ -139,23 +173,46 @@ We should also be able to open **https://localhost:8443** in our browser without
 
 **Linux (Ubuntu):** We'll document the certificate trust procedure once we've tested our setup on Ubuntu.
 
-#### Verify the backend connection
+#### Verify the backend and database connections
 
-To verify that Caddy correctly forwards API requests
-to our Rust backend, run:
+Our backend provides two independent health-check endpoints.
+
+| Endpoint | Purpose |
+|---|---|
+| `/api/health` | Liveness: verifies that the Rust backend is running and responsive |
+| `/api/readiness` | Readiness: verifies that the backend can communicate with PostgreSQL |
+
+**Liveness check**
 
 ```bash
-curl https://localhost:8443/api/health
+curl -i https://localhost:8443/api/health
 ```
 
-Expected response:
+Expected response: HTTP `200 OK`
 
 ```text
 Pet&Pur backend is running!
 ```
 
-This endpoint verifies that our backend is running
-and accessible through Caddy.
+**Readiness check**
+
+```bash
+curl -i https://localhost:8443/api/readiness
+```
+
+Expected response when PostgreSQL is available: HTTP `200 OK`
+
+```text
+Database connection is healthy.
+```
+
+Expected response when the database check fails: HTTP `503 Service Unavailable`
+
+```text
+Database connection is unhealthy.
+```
+
+The separation between liveness and readiness allows us to distinguish application failures from database availability issues.
 
 #### Troubleshooting
 
@@ -164,6 +221,8 @@ If Caddy doesn't start or our page isn't accessible, we can check the status of 
 ```bash
 docker compose ps
 docker compose logs caddy
+docker compose logs backend
+docker compose logs postgres
 ```
 
 **Certificate storage and security**
@@ -194,8 +253,95 @@ To stop and remove our running containers:
 docker compose down
 ```
 
-Our Docker named volume is preserved by default, allowing Caddy to reuse its certificate data the next time we start the application.
+Our Docker named volumes are preserved by default:
 
+| Volume | Purpose |
+|---|---|
+| `caddy_data` | Preserves Caddy's certificate authority and TLS data |
+| `postgres_data` | Preserves PostgreSQL database data |
+
+This allows both services to retain their data between container recreations.
+
+Avoid using `docker compose down -v` unless you intentionally want to delete the stored database data and Caddy certificates.
+
+## 🗄️ Database & Backend Architecture
+
+We use PostgreSQL 17 as our relational database and SQLx for asynchronous database communication.
+
+### Connection pooling
+
+Rather than establishing a new database connection for every incoming request, our backend maintains a shared connection pool.
+
+The pool is initialised during application startup and made available to HTTP handlers through Axum's shared application state.
+
+The maximum number of connections is configurable through `DATABASE_MAX_CONNECTIONS`, allowing us to adjust database resource usage without modifying the application code.
+
+### Backend structure
+
+We separate backend responsibilities into dedicated Rust modules to maintain a modular and maintainable architecture.
+
+```text
+backend/
+├── src/
+│   ├── main.rs       # Application startup, routing and shared state
+│   ├── config.rs     # Configuration validation and secret loading
+│   ├── db.rs         # Database connectivity and connection pooling
+│   └── logging.rs    # Structured logging configuration
+├── Cargo.toml
+├── Cargo.lock
+├── Dockerfile
+└── .dockerignore
+```
+
+### Error handling
+
+Our backend follows a fail-fast approach during startup. Invalid configuration, logging initialisation failures or unsuccessful initial database connections prevent the application from starting.
+
+Runtime database failures are handled without exposing internal error details through public API responses.
+
+## 📝 Logging & Observability
+
+We use `tracing` and `tracing-subscriber` to provide structured and configurable logging throughout our Rust backend.
+
+### Logging levels
+
+| Level | Purpose |
+|---|---|
+| `ERROR` | Critical failures and unsuccessful operations |
+| `WARN` | Unexpected conditions and operational events requiring attention |
+| `INFO` | General application and lifecycle information |
+| `DEBUG` | Detailed development and troubleshooting information |
+| `TRACE` | Highly detailed diagnostic information |
+
+The default logging level is `warn`. The application supports configuration through the `RUST_LOG` environment variable and rejects invalid logging filters during startup.
+
+### Database availability monitoring
+
+Our readiness handler uses thread-safe shared state to track changes in database availability.
+
+Rather than logging every readiness request, we log availability transitions:
+
+- **ERROR:** The database becomes unavailable.
+- **WARN:** The database connection recovers.
+- Repeated checks reporting the same status do not generate additional transition logs.
+
+This helps prevent excessive logging during prolonged database outages.
+
+Availability is evaluated when readiness requests are received rather than through continuous background monitoring.
+
+### Accessing logs
+
+Backend logs are accessible through Docker Compose:
+
+```bash
+docker compose logs backend
+```
+
+To follow logs in real time:
+
+```bash
+docker compose logs -f backend
+```
 
 ## 🌿 GitHub Workflow
 
@@ -339,12 +485,22 @@ We'll aim to:
 - Restrict database access to authorised services.
 - Respect GDPR requirements and users' privacy.
 
+### Current security measures
+
+- HTTPS through Caddy with locally generated TLS certificates.
+- Database credentials managed through Docker secrets.
+- Local environment files, secrets and generated certificates excluded from version control.
+- Backend and database ports not directly exposed to the host machine.
+- Configuration validation during application startup.
+- Generic public database error responses, with diagnostic details logged internally.
+
 ## 📌 Project Status
 
-**Current phase:** Infrastructure setup and initial development.
+## 📌 Project Status
 
-We're building the foundations of Pet&Pur before
-implementing its core dating features.
+**Current phase:** Infrastructure setup and backend development.
+
+We're building the foundations of Pet&Pur before implementing its core dating features.
 
 **Completed:**
 
@@ -357,16 +513,27 @@ implementing its core dating features.
 - Backend containerisation.
 - Internal Docker networking.
 - Reverse proxy routing for API requests.
-- Initial backend health-check endpoint.
+- PostgreSQL containerisation and persistent storage.
+- Database credential management through Docker secrets.
+- Database configuration loading and validation.
+- SQLx asynchronous connection pooling.
+- Shared application state through Axum.
+- Independent liveness and readiness endpoints.
+- Structured logging and configurable logging levels.
+- Thread-safe database availability tracking.
+- Database outage and recovery logging implementation.
 
 **Next steps:**
 
-- Integrate PostgreSQL.
-- Establish backend-to-database communication.
+- Validate backend-to-database communication at runtime.
+- Test database outage and recovery behaviour.
+- Configure logging verbosity through Docker Compose.
+- Update GitHub Actions for database configuration and secrets.
+- Introduce dedicated Docker networks to further restrict database access.
+- Implement database migrations.
+- Expand automated tests and integration checks.
 - Set up the React frontend.
 - Configure frontend routing through Caddy.
-- Implement database migrations.
-- Expand our automated tests and CI checks.
+- Implement user registration and authentication.
 
-We'll continue updating our documentation as
-Pet&Pur takes shape.
+We'll continue updating our documentation as Pet&Pur takes shape.

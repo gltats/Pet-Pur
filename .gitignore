@@ -1,6 +1,7 @@
 # Environment variables and secrets
 .env
 .DS_Store
+secrets/
 
 # Rust build artifacts
 target/

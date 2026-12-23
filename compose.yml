@@ -1,3 +1,11 @@
+x-database-env: &database-env
+  POSTGRES_USER: ${POSTGRES_USER}
+  POSTGRES_DB: ${POSTGRES_DB}
+  POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+
+x-database-secrets: &database-secrets
+  - postgres_password
+
 services:
   caddy:
     image: caddy:2
@@ -11,6 +19,34 @@ services:
   
   backend:
     build: ./backend
+    environment:
+      <<: *database-env
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      DATABASE_MAX_CONNECTIONS: ${DATABASE_MAX_CONNECTIONS}
+    secrets: *database-secrets
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:17
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    environment:
+      <<: *database-env
+    secrets: *database-secrets
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "localhost", "-U", "${POSTGRES_USER}", "-d", "${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
 
 volumes:
   caddy_data:
+  postgres_data:
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password.txt
